@@ -1,9 +1,5 @@
 package com.vistahive.calendarpoc
 
-import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -15,10 +11,12 @@ import android.os.HandlerThread
 import android.os.IBinder
 import android.provider.CalendarContract.Events
 import android.util.Log
+import java.time.ZoneId
 
 /**
  * User-started foreground service. It watches the shared Calendar Provider,
- * not Samsung Calendar's UI. The notification is intentionally visible.
+ * not Samsung Calendar's UI. Its notification stays visible (worded as a reminder).
+ * Screens never stop it; only Stop Monitoring in Configuration does.
  */
 class CalendarMonitorService : Service() {
     private lateinit var workerThread: HandlerThread
@@ -31,6 +29,7 @@ class CalendarMonitorService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        isRunning = true
         workerThread = HandlerThread("CalendarPocObserver").apply { start() }
         worker = Handler(workerThread.looper)
         tracker = ProcessedEventStore(this)
@@ -38,12 +37,10 @@ class CalendarMonitorService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            ACTION_STOP -> {
-                stopMonitoring()
-                stopSelf()
-                return START_NOT_STICKY
-            }
+        if (intent?.action == ACTION_STOP) {
+            stopMonitoring()
+            stopSelf()
+            return START_NOT_STICKY
         }
 
         try {
@@ -67,16 +64,16 @@ class CalendarMonitorService : Service() {
     }
 
     private fun startAsForegroundService() {
-        createNotificationChannel()
-        val notification = buildNotification()
+        ReminderNotification.ensureChannel(this)
+        val notification = ReminderNotification.build(this)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(
-                NOTIFICATION_ID,
+                ReminderNotification.NOTIFICATION_ID,
                 notification,
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
             )
         } else {
-            startForeground(NOTIFICATION_ID, notification)
+            startForeground(ReminderNotification.NOTIFICATION_ID, notification)
         }
     }
 
@@ -87,6 +84,7 @@ class CalendarMonitorService : Service() {
             }
         }
         observer = contentObserver
+        monitoringSessionId++
         contentResolver.registerContentObserver(Events.CONTENT_URI, true, contentObserver)
         AppStateStore.setActive(this, true)
         AppStateStore.appendLog(this, "Monitor started. Preparing initial calendar baseline…")
@@ -123,61 +121,17 @@ class CalendarMonitorService : Service() {
         if (!AppStateStore.isBaselineDone(this)) return
 
         try {
-            val events = repository.getAllEvents()
-            var detected = 0
-
-            // Process oldest-first so that the activity log follows the user's actions.
-            events.asReversed().forEach { event ->
-                if (tracker.isTracked(event.id)) return@forEach
-
-                if (event.deleted) {
-                    tracker.markTracked(event.id)
-                    return@forEach
-                }
-
-                if (event.title.isBlank()) {
-                    // Leave untracked. A later provider notification may arrive after the title is saved.
-                    return@forEach
-                }
-
-                if (event.title.startsWith(CalendarEventRepository.OUTPUT_TITLE_PREFIX)) {
-                    tracker.markTracked(event.id)
-                    return@forEach
-                }
-
-                if (event.recurring) {
-                    tracker.markTracked(event.id)
-                    AppStateStore.appendLog(this, "Skipped recurring event: ${event.title}")
-                    return@forEach
-                }
-
-                if (event.endMillis <= event.startMillis) {
-                    tracker.markTracked(event.id)
-                    AppStateStore.appendLog(this, "Skipped event with invalid time range: ${event.title}")
-                    return@forEach
-                }
-
-                try {
-                    val newId = repository.createNextDayCopy(event)
-                    tracker.markTracked(event.id)
-                    tracker.markTracked(newId)
-                    detected++
-                    AppStateStore.appendLog(
-                        this,
-                        "Created next-day copy: ${event.title} (source ID ${event.id}, new ID $newId)"
-                    )
-                } catch (error: Exception) {
-                    // Do not mark the source as handled: a later Scan Now can retry it.
-                    AppStateStore.appendLog(
-                        this,
-                        "Could not copy '${event.title}': ${error.message ?: error.javaClass.simpleName}"
-                    )
-                    Log.e(TAG, "Unable to create next-day event for ${event.id}", error)
-                }
-            }
-
-            if (detected > 0) {
-                AppStateStore.appendLog(this, "Scan complete: created $detected next-day event(s).")
+            val processor = EventProcessor(
+                tracker = tracker,
+                writer = PredictionWriter { repository.insertPrediction(it) },
+                appPackage = packageName,
+                zone = ZoneId.systemDefault(),
+                log = { AppStateStore.appendLog(this, it) }
+            )
+            // Settings are read on every scan, so changes apply without restarting monitoring.
+            val created = processor.process(repository.getAllEvents(), TrickSettingsStore.load(this))
+            if (created > 0) {
+                AppStateStore.appendLog(this, "Scan complete: created $created prediction(s).")
             }
         } catch (securityException: SecurityException) {
             AppStateStore.appendLog(this, "Calendar access error: ${securityException.message}")
@@ -185,52 +139,6 @@ class CalendarMonitorService : Service() {
             AppStateStore.appendLog(this, "Calendar scan failed: ${error.message}")
             Log.e(TAG, "Calendar scan failed", error)
         }
-    }
-
-    private fun createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "Calendar monitoring",
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = "Visible status notification while Calendar Monitor POC watches calendar changes."
-                setShowBadge(false)
-            }
-            getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
-        }
-    }
-
-    private fun buildNotification(): Notification {
-        val openAppIntent = PendingIntent.getActivity(
-            this,
-            100,
-            Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val stopIntent = PendingIntent.getService(
-            this,
-            101,
-            Intent(this, CalendarMonitorService::class.java).setAction(ACTION_STOP),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Notification.Builder(this, CHANNEL_ID)
-        } else {
-            @Suppress("DEPRECATION")
-            Notification.Builder(this)
-        }
-
-        return builder
-            .setSmallIcon(R.drawable.ic_stat_calendar)
-            .setContentTitle("Calendar Monitor is active")
-            .setContentText("Watching for new calendar entries")
-            .setContentIntent(openAppIntent)
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .addAction(0, "Stop", stopIntent)
-            .build()
     }
 
     private fun stopMonitoring() {
@@ -242,18 +150,14 @@ class CalendarMonitorService : Service() {
         if (::worker.isInitialized) worker.removeCallbacksAndMessages(null)
         AppStateStore.setActive(this, false)
         if (wasActive) AppStateStore.appendLog(this, "Monitoring stopped.")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-        } else {
-            @Suppress("DEPRECATION")
-            stopForeground(true)
-        }
+        stopForeground(STOP_FOREGROUND_REMOVE)
     }
 
     override fun onDestroy() {
         stopMonitoring()
         if (::tracker.isInitialized) tracker.close()
         if (::workerThread.isInitialized) workerThread.quitSafely()
+        isRunning = false
         super.onDestroy()
     }
 
@@ -263,9 +167,17 @@ class CalendarMonitorService : Service() {
         const val ACTION_START = "com.vistahive.calendarpoc.action.START"
         const val ACTION_STOP = "com.vistahive.calendarpoc.action.STOP"
         const val ACTION_SCAN = "com.vistahive.calendarpoc.action.SCAN"
-        private const val CHANNEL_ID = "calendar_monitor_channel"
-        private const val NOTIFICATION_ID = 4201
         private const val SCAN_DEBOUNCE_MS = 900L
         private const val TAG = "CalendarMonitorPOC"
+
+        /** True while the service exists in this process. */
+        @Volatile
+        var isRunning = false
+            private set
+
+        /** Increases each time monitoring (re)starts; lets tests prove it was not restarted. */
+        @Volatile
+        var monitoringSessionId = 0
+            private set
     }
 }

@@ -1,5 +1,5 @@
 $ErrorActionPreference = "Stop"
-$GradleVersion = "8.13"
+$GradleVersion = "9.9.3"
 $BootstrapRoot = Join-Path $HOME ".gradle\vistahive-calendar-poc"
 $GradleHome = Join-Path $BootstrapRoot "gradle-$GradleVersion"
 $GradleExe = Join-Path $GradleHome "bin\gradle.bat"
@@ -18,7 +18,7 @@ if (-not (Test-Path $GradleExe)) {
 Write-Host "Generating the standard Gradle Wrapper files in this project..."
 Push-Location $PSScriptRoot
 try {
-    & $GradleExe wrapper --gradle-version $GradleVersion --distribution-type bin
+    & $GradleExe wrapper --gradle-version $GradleVersion --distribution-type bin --no-validate-url
     if ($LASTEXITCODE -ne 0) {
         throw "Gradle wrapper generation failed with exit code $LASTEXITCODE"
     }

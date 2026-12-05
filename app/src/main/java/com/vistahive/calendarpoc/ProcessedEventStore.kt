@@ -11,7 +11,7 @@ class ProcessedEventStore(context: Context) : SQLiteOpenHelper(
     DATABASE_NAME,
     null,
     DATABASE_VERSION
-) {
+), EventTracker {
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
             "CREATE TABLE tracked_events (event_id INTEGER PRIMARY KEY, tracked_at INTEGER NOT NULL)"
@@ -22,14 +22,14 @@ class ProcessedEventStore(context: Context) : SQLiteOpenHelper(
         // No schema upgrades are needed for this first POC version.
     }
 
-    fun isTracked(eventId: Long): Boolean {
+    override fun isTracked(eventId: Long): Boolean {
         readableDatabase.rawQuery(
             "SELECT 1 FROM tracked_events WHERE event_id = ? LIMIT 1",
             arrayOf(eventId.toString())
         ).use { cursor -> return cursor.moveToFirst() }
     }
 
-    fun markTracked(eventId: Long) {
+    override fun markTracked(eventId: Long) {
         val values = ContentValues().apply {
             put("event_id", eventId)
             put("tracked_at", System.currentTimeMillis())
